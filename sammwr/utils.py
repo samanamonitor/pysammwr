@@ -4,6 +4,7 @@ from cryptography import x509
 import re
 import io
 import xml.etree.ElementTree as ET
+from datetime import datetime, UTC
 
 def cert_key_prov_info(s):
     offset_to_container_name, offset_to_provider_name, provider_type, \
@@ -70,16 +71,110 @@ class CertBlob:
         while len(s):
             PropertyID, _, Length = struct.unpack("iii", s[:12])
             Value = self.PropertyTransform.get(PropertyID, lambda x:x)(s[12:12+Length])
-            _ = self.cert_data.setdefault(self.PropertyName.get(PropertyID, PropertyID), Value)
+            _ = self.cert_data.setdefault(self.PropertyName.get(PropertyID, str(PropertyID)), Value)
             s = s[12+Length:]
+
+        if "certificate" not in self.cert_data:
+            return
+
+        self.cert_data_init()
+
+    def cert_data_init(self):
+        self.cert_data.setdefault('friendly_name', self.get_friendly_name())
+
+        for i in self.cert_data['certificate'].extensions:
+            name = f"{i.value.oid.dotted_string}"
+            for method in dir(i.value):
+                if method[0] == "_": continue
+                if method == "oid": continue
+                try:
+                    prop = getattr(i.value, method)
+                except:
+                    continue
+                try:
+                    _ = iter(prop)
+                    continue
+                except:
+                    pass
+                if prop.__class__.__name__ == "method": continue
+                name2 = f"{name}_{method}"
+                if isinstance(prop, x509.ObjectIdentifier):
+                    prop = prop.dotted_string
+                self.cert_data.setdefault(name2, prop)
 
     def has_property(self, key):
         return key in self.cert_data
 
+    def get_friendly_name(self):
+        cert = self.cert_data['certificate']
+        # Extract friendly name from subject
+        subject = cert.subject
+        if isinstance(subject, x509.name.Name) and len(subject.rdns) > 0:
+            _, _, fn = subject.rdns[0].rfc4514_string().partition("=")
+            if len(fn) > 0: 
+                return fn
+
+        # Extract friendly name from SAN
+        try:
+            exts = cert.extensions
+            san = exts.get_extension_for_oid(x509.ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+            san_list = list(map(lambda x: x.value, san.value))
+            return san_list[0]
+        except:
+            pass
+
+        return self.cert_data.get('sha1_hash').decode('utf-8')
+
+    @property
+    def common_name(self):
+        subject = self.cert_data['certificate'].subject
+        if isinstance(subject, x509.name.Name) and len(subject.rdns) > 0:
+            _, _, fn = subject.rdns[0].rfc4514_string().partition("=")
+            if len(fn) > 0: 
+                return fn
+        return ""
+
+    @property
+    def not_valid_after(self):
+        return self.cert_data['certificate'].not_valid_after_utc.timestamp() * 1000
+
+    @property
+    def subject(self):
+        return self.cert_data['certificate'].subject.rfc4514_string()
+
+    @property
+    def subject_alternative_name(self):
+        try:
+            san = self.cert_data['certificate'].extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
+            return list(map(lambda x: x.value, san.value))
+        except:
+            pass
+        return []
+
+    @property
+    def issuer(self):
+        return self.cert_data['certificate'].issuer.rfc4514_string()
+
+    @property
+    def sha1_hash(self):
+        return self.cert_data.get('sha1_hash', '')
+
+    @property
+    def sslcertkeyname(self):
+        return self.cert_data['friendly_name']
+
+    @property
+    def ssldaystoexpire(self):
+        return (self.cert_data['certificate'].not_valid_after_utc - datetime.now(UTC)).days
+
     def __getattr__(self, key):
-        if key not in self.cert_data:
-            raise AttributeError("Attribute %s not defined" % key)
-        return self.cert_data.get(key, None)
+        try:
+            return self.cert_data[key]
+        except:
+            pass
+
+        raise AttributeError("Attribute %s not defined" % key)
+
 
 
 def hexdump(binstring):
